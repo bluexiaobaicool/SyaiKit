@@ -27,7 +27,7 @@ public struct SyaiServerCalibrationProvider: CalibrationProvider {
     private static let logger = SyaiLogger(category: "CalibrationProvider")
 
     public init(
-        backend: SyaiBackend = .syaiTemplate,
+        backend: SyaiBackend = .ottaiTemplate,
         session: URLSession = .shared,
         onSessionRotated: (@Sendable(SyaiCredentials, String?) -> Void)? = nil,
         recoverSession: (@Sendable() async -> SyaiBackend?)? = nil,
