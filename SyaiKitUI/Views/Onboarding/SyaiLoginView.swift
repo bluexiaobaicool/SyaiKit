@@ -1,9 +1,8 @@
 //
-//  SyaiLoginView.swift
+//  SyaiLoginView.swift  ——  欧态版登录页
 //  SyaiKitUI
 //
-//  Copyright (c) 2026 Nightscout Foundation.
-//  Licensed under the MIT License. See LICENSE in the project root.
+//  手机号 + 短信验证码，两段式。
 //
 
 import LoopKitUI
@@ -20,54 +19,47 @@ struct SyaiLoginView: View {
                 header
 
                 VStack(spacing: 0) {
-                    fieldRow(icon: "envelope.fill") {
+                    fieldRow(icon: "phone.fill") {
                         TextField(
-                            String(localized: "Email", comment: "email field placeholder"),
-                            text: $viewModel.email
+                            "手机号",
+                            text: $viewModel.phone
                         )
-                        .keyboardType(.emailAddress)
-                        .textContentType(.username)
-                        .textInputAutocapitalization(.never)
+                        .keyboardType(.numberPad)
+                        .textContentType(.telephoneNumber)
                         .disableAutocorrection(true)
                     }
                     Divider().padding(.leading, 54)
-                    fieldRow(icon: "lock.fill") {
-                        SecureField(
-                            String(localized: "Password", comment: "password field placeholder"),
-                            text: $viewModel.password
+                    fieldRow(icon: "message.fill") {
+                        TextField(
+                            "短信验证码",
+                            text: $viewModel.smsCode
                         )
-                        .textContentType(.password)
+                        .keyboardType(.numberPad)
+                        .textContentType(.oneTimeCode)
                         .onSubmit(viewModel.submit)
+                        Button(action: viewModel.sendCode) {
+                            Text(viewModel.codeSent ? "重新获取" : "获取验证码")
+                                .font(.footnote)
+                        }
+                        .disabled(!viewModel.canSendCode)
                     }
                 }
                 .cardBackground()
 
-                VStack(alignment: .leading, spacing: 10) {
-                    Toggle(isOn: $viewModel.keepLoggedIn) {
-                        Label {
-                            Text("Keep me logged in", comment: "keep logged in toggle")
-                        } icon: {
-                            Image(systemName: "key.fill").foregroundColor(.accentColor)
-                        }
-                    }
-                    Text(
-                        viewModel.keepLoggedIn
-                            ?
-                            "Your session stays signed in for months. Your password is kept in the iOS Keychain so Trio can sign you back in if the session expires."
-                            :
-                            "Your password is used only to sign in and is never stored. If the session expires you'll be asked to sign in again.",
-                        comment: "login password footer"
-                    )
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(viewModel.codeSent ? "验证码已发送，请查收短信。" : "输入注册欧态的手机号，点右侧获取验证码。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    Text("登录后本机会直连欧态 M8 采集血糖，数据只在本机与你的账户间传输。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
                 }
                 .padding(16)
                 .cardBackground()
 
                 if let error = viewModel.errorMessage {
                     Label {
-                        Text("Failed to login: \(error)")
+                        Text("登录失败：\(error)")
                     } icon: {
                         Image(systemName: "exclamationmark.triangle.fill")
                     }
@@ -88,7 +80,7 @@ struct SyaiLoginView: View {
                     if viewModel.isBusy {
                         ActivityIndicator(isAnimating: .constant(true), style: .medium)
                     }
-                    Text("Log In", comment: "log in button")
+                    Text("登录")
                 }
             }
             .buttonStyle(ActionButtonStyle())
@@ -99,7 +91,7 @@ struct SyaiLoginView: View {
         }
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button(action: dismiss) { Text("Cancel", comment: "cancel") }
+                Button(action: dismiss) { Text("取消") }
             }
         }
     }
@@ -110,11 +102,11 @@ struct SyaiLoginView: View {
                 Circle()
                     .fill(Color.accentColor.opacity(0.15))
                     .frame(width: 76, height: 76)
-                Image(systemName: "person.crop.circle.fill")
+                Image(systemName: "waveform.path.ecg")
                     .font(.system(size: 34))
                     .foregroundColor(.accentColor)
             }
-            Text("Sign in to Syai", comment: "login header")
+            Text("登录欧态")
                 .font(.title2).bold()
         }
         .frame(maxWidth: .infinity)
