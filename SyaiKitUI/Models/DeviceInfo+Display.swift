@@ -10,6 +10,6 @@ import SyaiKit
 
 extension DeviceInfo {
     var productName: String {
-        deviceType == "X1" ? "Syai Ultra" : "Syai Tag"
+        deviceType == "X1" ? "欧态" : "Syai Tag"
     }
 }
