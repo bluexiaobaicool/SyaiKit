@@ -1,9 +1,10 @@
 //
-//  SyaiLoginViewModel.swift
+//  SyaiLoginViewModel.swift  ——  欧态版：手机号 + 短信验证码
 //  SyaiKitUI
 //
-//  Copyright (c) 2026 Nightscout Foundation.
-//  Licensed under the MIT License. See LICENSE in the project root.
+//  改造点：去掉邮箱/密码，改两段式登录
+//    ① 发验证码 user/smsCode → 拿 apiToken
+//    ② 提交验证码 user/checkSmsCode → JWT + glucoseSecretKey
 //
 
 import Combine
@@ -11,76 +12,96 @@ import SwiftUI
 import SyaiKit
 
 @MainActor final class SyaiLoginViewModel: ObservableObject {
-    @Published var email: String
-    @Published var password: String = ""
-    @Published var keepLoggedIn: Bool = true
+    @Published var phone: String
+    @Published var smsCode: String = ""
     @Published var isBusy = false
+    @Published var codeSent = false
     @Published var errorMessage: String?
 
     private let cgmManager: SyaiCGMManager
     private let onLoggedIn: () -> Void
     private let logger = SyaiLogger(category: "LoginViewModel")
     private var task: Task<Void, Never>?
+    /// 第一段返回的 apiToken，第二段签名要用
+    private var apiToken: String?
 
     init(cgmManager: SyaiCGMManager, allowDebugFeatures _: Bool = false, onLoggedIn: @escaping () -> Void) {
         self.cgmManager = cgmManager
         self.onLoggedIn = onLoggedIn
-        email = cgmManager.account?.email ?? ""
+        phone = cgmManager.account?.email ?? ""
+    }
+
+    private var normalizedPhone: String {
+        phone.filter(\.isNumber)
+    }
+
+    var canSendCode: Bool {
+        #if targetEnvironment(simulator)
+            return !isBusy
+        #else
+            return !isBusy && normalizedPhone.count == 11
+        #endif
     }
 
     var canSubmit: Bool {
         #if targetEnvironment(simulator)
-            // Simulator builds may submit with empty fields to skip login entirely.
             return !isBusy
         #else
-            return !isBusy && email.contains("@") && !password.isEmpty
+            return !isBusy && normalizedPhone.count == 11 && smsCode.count >= 4
         #endif
     }
 
-    func submit() {
-        guard canSubmit else { return }
+    /// 第一段：发短信
+    func sendCode() {
+        guard canSendCode else { return }
         errorMessage = nil
+        isBusy = true
+        let phone = normalizedPhone
+        task?.cancel()
+        task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await self.cgmManager.sendOttaiSmsCode(phone: phone)
+                self.apiToken = token
+                self.codeSent = true
+                self.isBusy = false
+            } catch {
+                self.isBusy = false
+                self.logger.error("send code failed: \(error)")
+                self.errorMessage = String(describing: error)
+            }
+        }
+    }
+
+    /// 第二段：提交验证码
+    func submit() {
         #if targetEnvironment(simulator)
-            // Empty fields on the simulator = skip login and proceed with no
-            // session; anything else is a fake login (see CGMManager+Simulation).
-            if email.isEmpty, password.isEmpty {
+            // 模拟器：空字段 = 跳过登录
+            if normalizedPhone.isEmpty, smsCode.isEmpty {
                 logger.info("simulator skip-login")
             } else {
                 cgmManager.startSimulatedAccount()
             }
             onLoggedIn()
         #else
-            logIn()
-        #endif
-    }
-
-    private func logIn() {
-        isBusy = true
-        let email = self.email.trimmingCharacters(in: .whitespacesAndNewlines)
-        task?.cancel()
-        task = Task { [weak self] in
-            guard let self else { return }
-            let password = self.password
-            do {
-                try await self.cgmManager.login(
-                    email: email,
-                    password: password,
-                    keepLoggedIn: self.keepLoggedIn
-                )
-                self.isBusy = false
-                self.password = "" // don't keep the password in memory past use
-                self.onLoggedIn()
-            } catch {
-                self.isBusy = false
-                self.logger.error("login failed: \(error)")
-
-                // The login flow either throws LoginError or a transport error
-                self.errorMessage = (error as? SyaiEnvelopedClient.LoginError)?.description
-                    ?? String(
-                        localized: "please check your connection and try again.",
-                        comment: "login error: unexpected failure"
-                    )
+            guard canSubmit, let token = apiToken else { return }
+            errorMessage = nil
+            isBusy = true
+            let phone = normalizedPhone
+            let code = smsCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            task?.cancel()
+            task = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.cgmManager.loginOttai(phone: phone, smsCode: code, apiToken: token)
+                    self.isBusy = false
+                    self.onLoggedIn()
+                } catch {
+                    self.isBusy = false
+                    self.logger.error("login failed: \(error)")
+                    self.errorMessage = String(describing: error)
+                }
             }
-        }
+        #endif
     }
 }
