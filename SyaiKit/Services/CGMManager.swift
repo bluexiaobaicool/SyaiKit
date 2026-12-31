@@ -14,7 +14,7 @@ import UIKit
 
 public final class SyaiCGMManager: CGMManager, @unchecked Sendable {
     public static let pluginIdentifier = "SyaiCGMManager"
-    public static let localizedTitle = "Syai Ultra"
+    public static let localizedTitle = "欧态"
     public static let healthKitStorageDelay: TimeInterval = 0
 
     public var localizedTitle: String { Self.localizedTitle }
