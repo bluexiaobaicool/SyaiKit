@@ -47,7 +47,7 @@ public struct SyaiAccountSession: Codable, Sendable, Equatable {
         SyaiCredentials(refreshToken: refreshToken, accessToken: accessToken)
     }
 
-    public func backend(template: SyaiBackend = .syaiTemplate) -> SyaiBackend {
+    public func backend(template: SyaiBackend = .ottaiTemplate) -> SyaiBackend {
         var b = template.withCredentials(credentials)
         b.glucoseSecretKey = glucoseSecretKey
         return b
