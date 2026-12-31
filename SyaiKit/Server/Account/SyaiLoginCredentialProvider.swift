@@ -29,7 +29,7 @@ public struct SyaiLoginCredentialProvider {
     public init(
         email: String,
         password: String,
-        template: SyaiBackend = .syaiTemplate,
+        template: SyaiBackend = .ottaiTemplate,
         session: URLSession = .shared
     ) {
         self.email = email
