@@ -13,7 +13,7 @@ extension SyaiSettingsView {
         Alert(
             title: Text("Remove CGM", comment: "delete title"),
             message: Text(
-                "Are you sure you want to stop using the Syai Ultra? Your Syai account stays signed in, and sensor history is kept.",
+                "Are you sure you want to stop using the 欧态? Your Syai account stays signed in, and sensor history is kept.",
                 comment: "delete message"
             ),
             primaryButton: .destructive(Text("Confirm", comment: "confirm")) { viewModel.deleteCGM() },
