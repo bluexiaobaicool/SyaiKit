@@ -207,7 +207,7 @@ final class SyaiUIController: UINavigationController, CGMManagerOnboarding, Comp
             )
             return hostingController(
                 rootView: SyaiSettingsView(viewModel: viewModel),
-                title: String(localized: "Syai Ultra", comment: "settings screen title"),
+                title: String(localized: "欧态", comment: "settings screen title"),
                 largeTitleDisplayMode: .never
             )
 
