@@ -30,14 +30,18 @@ extension SyaiCGMManager {
         }
     }
 
-    public func login(email: String, password: String, keepLoggedIn: Bool = true) async throws {
-        let provider = SyaiLoginCredentialProvider(email: email, password: password, template: .syaiTemplate)
-        let backend = try await provider.backend()
-        let session = SyaiAccountSession(
-            email: email,
-            backend: backend,
-            password: keepLoggedIn ? password : nil
-        )
+    /// 欧态第一段：发短信验证码，返回 apiToken（登录时还要用）
+    public func sendOttaiSmsCode(phone: String) async throws -> String {
+        try await OttaiSmsLoginProvider(phone: phone).sendCode()
+    }
+
+    /// 欧态第二段：拿验证码换 JWT + glucoseSecretKey，装上会话
+    public func loginOttai(phone: String, smsCode: String, apiToken: String) async throws {
+        let result = try await OttaiSmsLoginProvider(phone: phone)
+            .login(smsCode: smsCode, apiToken: apiToken)
+        var backend = SyaiBackend.ottaiTemplate.withCredentials(result.credentials)
+        if let gsk = result.glucoseSecretKey, !gsk.isEmpty { backend.glucoseSecretKey = gsk }
+        let session = SyaiAccountSession(email: phone, backend: backend, password: nil)
         await MainActor.run { self.installSession(session) }
     }
 
@@ -61,7 +65,7 @@ extension SyaiCGMManager {
                 let provider = SyaiLoginCredentialProvider(
                     email: email,
                     password: password,
-                    template: .syaiTemplate
+                    template: .ottaiTemplate
                 )
                 let backend = try await provider.backend()
                 let session = SyaiAccountSession(email: email, backend: backend, password: password)
