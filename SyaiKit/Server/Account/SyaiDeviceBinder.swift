@@ -18,7 +18,7 @@ public struct SyaiServerDeviceBinder: Sendable {
     private let sessionRetrying: SyaiSessionRetrying
 
     public init(
-        backend: SyaiBackend = .syaiTemplate,
+        backend: SyaiBackend = .ottaiTemplate,
         session: URLSession = .shared,
         onSessionRotated: (@Sendable(SyaiCredentials, String?) -> Void)? = nil,
         recoverSession: (@Sendable() async -> SyaiBackend?)? = nil,
