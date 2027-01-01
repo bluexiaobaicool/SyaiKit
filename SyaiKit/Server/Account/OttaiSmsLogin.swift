@@ -1,15 +1,11 @@
 //
-//  OttaiSmsLogin.swift  ——  欧态手机号 + 短信验证码登录（真实契约版 v3）
+//  OttaiSmsLogin.swift  ——  欧态手机号 + 短信验证码登录（真实契约版 v4）
 //
-//  契约来自 aa-trsv/OttaiKit（iAPS 的欧态插件）源码，并用真实手机号实测通过：
-//    ① GET  user/apiToken   signature = md5(app + deviceId + ts + seed)
-//    ② POST user/smsCode    body {phoneCode, phone, apiToken, smsType:1, signature}
-//                           signature = md5(app + deviceId + ts + phone + apiToken + seed)
-//                           ★ 响应里的 data 就是 requestId（不是随机 uuid！）
-//    ③ POST user/smsLogin   body {phoneCode, phone, validCode, requestId, signature}
-//                           signature = md5(app + deviceId + ts + requestId + phone + code + seed)
-//
-//  实测：18361722999 走②返回 code=OK，data = 01A2D032-8B0F-5789-BC4D-F9A46545DC52。
+//  v3 实测：smsCode 返回 OK + requestId，smsLogin 服务端已认可签名
+//  （用错验证码验证过，回的是 Sms_CodeInvalid 而不是签名错）。
+//  v4 只修一件事：smsLogin 的响应里 accessToken 的位置不固定、且不一定有
+//  refreshToken，所以改成“全深度搜索 + 无 refresh 时回退到 accessToken”，
+//  并在失败时把响应的字段名打出来，便于一次定位。
 //
 
 import CryptoKit
@@ -110,10 +106,15 @@ public struct OttaiSmsLoginProvider {
         guard Self.isSuccess(parsed.code) else {
             throw LoginIssue.server(code: parsed.code ?? "unknown", message: parsed.message)
         }
-        guard let requestId = parsed.root?["data"] as? String, !requestId.isEmpty else {
-            throw LoginIssue.malformedResponse("smsCode.data 里没有 requestId")
+        if let rid = parsed.root?["data"] as? String, !rid.isEmpty {
+            return OttaiSmsTicket(apiToken: apiToken, requestId: rid)
         }
-        return OttaiSmsTicket(apiToken: apiToken, requestId: requestId)
+        if let rid = Self.deepFindString(parsed.root as Any, keys: ["requestid"]), !rid.isEmpty {
+            return OttaiSmsTicket(apiToken: apiToken, requestId: rid)
+        }
+        throw LoginIssue.malformedResponse(
+            "smsCode.data 里没有 requestId；响应字段：\(Self.keyList(parsed.root))"
+        )
     }
 
     // MARK: - ③ 验证码换 JWT
@@ -145,26 +146,95 @@ public struct OttaiSmsLoginProvider {
             throw LoginIssue.server(code: parsed.code ?? "unknown", message: parsed.message)
         }
         guard let root = parsed.root, let result = Self.parseLoginResult(root) else {
-            throw LoginIssue.malformedResponse("smsLogin 响应里没有 accessToken/refreshToken")
+            throw LoginIssue.malformedResponse(
+                "smsLogin 没找到 accessToken；响应字段：\(Self.keyList(parsed.root))"
+            )
         }
         return result
     }
 
+    // MARK: - 解析工具
+
+    /// `data` 可能是对象，也可能被再包一层 JSON 字符串；统一摊平成对象。
+    private static func dataObject(_ root: [String: Any]) -> [String: Any] {
+        if let d = root["data"] as? [String: Any] { return d }
+        if let s = root["data"] as? String, let o = jsonObject(s) { return o }
+        if let d = root["result"] as? [String: Any] { return d }
+        return root
+    }
+
+    private static func jsonObject(_ s: String) -> [String: Any]? {
+        guard let d = s.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
+    }
+
     private static func parseLoginResult(_ root: [String: Any]) -> SyaiEnvelopedClient.LoginResult? {
-        let dataObj = (root["data"] as? [String: Any]) ?? root
-        let jwt = (dataObj["jwtToken"] as? [String: Any]) ?? dataObj
-        guard let access = (jwt["accessToken"] as? String) ?? (dataObj["accessToken"] as? String),
-              !access.isEmpty,
-              let refresh = (jwt["refreshToken"] as? String) ?? (dataObj["refreshToken"] as? String),
-              !refresh.isEmpty
-        else { return nil }
-        let gsk = (dataObj["glucoseSecretKey"] as? String)
-            ?? (dataObj["secretKey"] as? String)
-            ?? (dataObj["gsk"] as? String)
+        let dataObj = dataObject(root)
+        let access = deepFindString(dataObj, keys: ["accesstoken", "access_token", "mobilesecretkey"])
+            ?? jwtLookingString(dataObj)
+        guard let access, !access.isEmpty else { return nil }
+        let refresh = deepFindString(dataObj, keys: ["refreshtoken", "refresh_token"]) ?? access
+        let gsk = deepFindString(dataObj, keys: ["glucosesecretkey", "secretkey", "gsk", "glucosekey"])
         let creds = SyaiCredentials(refreshToken: refresh, accessToken: access)
         return SyaiEnvelopedClient.LoginResult(
             credentials: creds,
             glucoseSecretKey: (gsk?.isEmpty == false) ? gsk : nil
         )
+    }
+
+    /// 在任意深度按字段名（小写比较）找非空字符串。
+    private static func deepFindString(_ any: Any, keys: Set<String>, depth: Int = 0) -> String? {
+        if depth > 8 { return nil }
+        if let d = any as? [String: Any] {
+            for (k, v) in d where keys.contains(k.lowercased()) {
+                if let s = v as? String, !s.isEmpty, s != "null" { return s }
+            }
+            for (_, v) in d {
+                if let s = deepFindString(v, keys: keys, depth: depth + 1) { return s }
+            }
+        } else if let a = any as? [Any] {
+            for v in a {
+                if let s = deepFindString(v, keys: keys, depth: depth + 1) { return s }
+            }
+        } else if let s = any as? String, s.hasPrefix("{"), let o = jsonObject(s) {
+            return deepFindString(o, keys: keys, depth: depth + 1)
+        }
+        return nil
+    }
+
+    /// 兜底：任何一个长得像 JWT 的字符串（eyJ...x.y.z）当成 accessToken。
+    private static func jwtLookingString(_ any: Any, depth: Int = 0) -> String? {
+        if depth > 8 { return nil }
+        if let d = any as? [String: Any] {
+            for (_, v) in d {
+                if let s = jwtLookingString(v, depth: depth + 1) { return s }
+            }
+        } else if let a = any as? [Any] {
+            for v in a {
+                if let s = jwtLookingString(v, depth: depth + 1) { return s }
+            }
+        } else if let s = any as? String, s.hasPrefix("eyJ"), s.filter({ $0 == "." }).count == 2 {
+            return s
+        }
+        return nil
+    }
+
+    /// 只把字段名（不含值）拼出来，方便一次性定位响应结构，不泄露令牌。
+    private static func keyList(_ root: [String: Any]?, depth: Int = 0) -> String {
+        guard let root, depth < 3 else { return "…" }
+        var out: [String] = []
+        for k in root.keys.sorted() {
+            let v = root[k]
+            if let d = v as? [String: Any] {
+                out.append("\(k){\(keyList(d, depth: depth + 1))}")
+            } else if let a = v as? [Any] {
+                out.append("\(k)[\(a.count)]")
+            } else if v is NSNull {
+                out.append("\(k)=null")
+            } else {
+                out.append(k)
+            }
+        }
+        return out.joined(separator: ",")
     }
 }
