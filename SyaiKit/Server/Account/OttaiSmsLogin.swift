@@ -1,25 +1,23 @@
 //
-//  OttaiSmsLogin.swift  ——  欧态手机号 + 短信验证码登录（自探测版）
+//  OttaiSmsLogin.swift  ——  欧态手机号 + 短信验证码登录（端点已按官方 APK 校正）
 //
-//  流程：GET user/apiToken → POST user/smsCode → POST user/checkSmsCode
+//  从官方 APK（com.ottai.tag 1.69.0，Flutter）的 libapp.so 里提取到的真实端点：
+//    GET  user/apiToken           取 apiToken
+//    POST user/smsCode            发短信
+//    POST user/smsLogin           ★ 短信登录（之前误用了 user/checkSmsCode —— 那是
+//                                 换绑手机号时校验旧号码的登录态接口，必须带 JWT，
+//                                 所以我们一直被回 401 AuthFailed_TokenNull）
+//  服务端错误码实测存在于 APK：Sms_CodeInvalid / User_TimestampExpired / User_InvalidParams /
+//  USER_REGISTERED / AuthFailed_TokenNull / AuthFailed_TokenInvalid
 //
-//  实测结论（2026-12-31 / 2027-01-01）：
-//   · smsCode 接口可以不带 Authorization 直接发，短信能到手机；
-//   · checkSmsCode 不带 Authorization 一律返回 HTTP 401
-//     {"code":"AuthFailed_TokenNull","msg":"token is null"}；
-//   · 签名模板此前只有 4 个候选，且 login 用的 secret 段错用了国家码。
-//
-//  因此这里改成「一次点击、按候选顺序自动试探」：签名错 / token 空不会消耗验证码，
-//  一旦服务端给出别的业务码（说明签名已通过）立即停止并抛出真实原因。
+//  签名模板仍未在 APK 里解密出来（AOT 混淆），因此 login 仍按候选顺序自动试探；
+//  签名不对 → 不会消耗验证码；只有 Sms_CodeInvalid 才说明签名已过、验证码本身有问题。
 //
 
 import CryptoKit
 import Foundation
 
 public struct OttaiSmsLoginProvider {
-    /// 验证码有效期外的重试上限（每个候选一次网络请求）。
-    private static let maxAttempts = 10
-
     let phone: String
     /// 国家码，默认 86。
     let countryCode: String
@@ -50,7 +48,14 @@ public struct OttaiSmsLoginProvider {
         public var description: String {
             switch self {
             case let .server(code, message):
-                return "欧态服务端拒绝：\(code) \(message ?? "")"
+                switch code {
+                case "Sms_CodeInvalid": return "验证码不对或已过期（Sms_CodeInvalid）"
+                case "SendSmsError": return "短信发送失败，请稍后再试（SendSmsError）"
+                case "User_TimestampExpired": return "请求时间与服务器偏差过大，检查手机时间"
+                case "User_InvalidParams": return "参数不被接受（User_InvalidParams）"
+                case "USER_REGISTERED": return "该手机号已注册，请用验证码登录"
+                default: return "欧态服务端拒绝：\(code) \(message ?? "")"
+                }
             case let .malformedResponse(why):
                 return "响应结构不符：\(why)"
             case let .allCandidatesFailed(list):
@@ -59,119 +64,133 @@ public struct OttaiSmsLoginProvider {
         }
     }
 
-    /// ① 取 apiToken（未登录可用），② 发短信。Authorization 两态都试一遍。
+    /// 业务码判定：只有 OK/SUCCESS 才算成功。
+    private static func businessCode(_ data: Data) -> (code: String?, message: String?, root: [String: Any]?) {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (nil, nil, nil)
+        }
+        return (root["code"] as? String, root["msg"] as? String, root)
+    }
+
+    private static func isSuccess(_ code: String?) -> Bool {
+        guard let code else { return true }
+        return code == "OK" || code == "SUCCESS" || code == "200"
+    }
+
+    // MARK: - 发短信
+
+    /// ① 取 apiToken，② 发短信。失败会把服务端业务码抛出来，不再假装“已发送”。
     public func sendCode() async throws -> String {
         let client = SyaiEnvelopedClient(backend: template, urlSession: session)
         let apiToken = try await client.getApiToken()
-        var lastError: Error?
-        for withAuth in [false, true] {
-            let ts = SyaiBackend.timestampMillis()
-            var headers = ["timestamp": ts, "productModel": template.productModel]
-            if withAuth { headers["Authorization"] = apiToken }
-            let signature = Self.md5Hex(
-                template.appName + template.deviceId + ts + apiToken + phone + countryCode
-                    + SyaiBackend.deviceSignKey
-            )
-            do {
-                _ = try await client.envelopedPOST(
-                    path: "user/smsCode",
-                    body: [
-                        "phone": phone,
-                        "phoneCode": countryCode,
-                        "apiToken": apiToken,
-                        "signature": signature
-                    ],
-                    extraHeaders: headers,
-                    authed: false
-                )
-                return apiToken
-            } catch {
-                lastError = error
-            }
+        let ts = SyaiBackend.timestampMillis()
+        let signature = Self.md5Hex(
+            template.appName + template.deviceId + ts + apiToken + phone + countryCode
+                + SyaiBackend.deviceSignKey
+        )
+        let data = try await client.envelopedPOST(
+            path: "user/smsCode",
+            body: [
+                "phone": phone,
+                "phoneCode": countryCode,
+                "apiToken": apiToken,
+                "signature": signature
+            ],
+            extraHeaders: ["timestamp": ts, "productModel": template.productModel],
+            authed: false
+        )
+        let parsed = Self.businessCode(data)
+        guard Self.isSuccess(parsed.code) else {
+            throw LoginIssue.server(code: parsed.code ?? "unknown", message: parsed.message)
         }
-        throw lastError ?? LoginIssue.malformedResponse("smsCode 未返回")
+        return apiToken
     }
 
-    /// ③ 提交验证码。候选按「最像官方 App」的顺序排列。
+    // MARK: - 短信登录
+
     public func login(smsCode: String, apiToken: String? = nil) async throws -> SyaiEnvelopedClient.LoginResult {
         let client = SyaiEnvelopedClient(backend: template, urlSession: session)
-        let token: String
-        if let apiToken, !apiToken.isEmpty {
-            token = apiToken
-        } else {
-            token = try await client.getApiToken()
-        }
+        let token = (apiToken?.isEmpty == false) ? apiToken! : (try await client.getApiToken())
 
         let app = template.appName
         let dev = template.deviceId
         let key = SyaiBackend.deviceSignKey
         let sms = smsCode
         let country = countryCode
+        let phoneNumber = phone
+        let productModel = template.productModel
 
-        // (标签, body, 附带 Authorization?, 签名输入拼装函数)
         typealias SigFn = (_ ts: String, _ apiToken: String) -> String
+        typealias BodyFn = (_ apiToken: String) -> [String: String]
 
-        func body(_ phoneCodeValue: String) -> [String: String] {
-            [
-                "phone": phone,
-                "phoneCode": phoneCodeValue,
-                "smsCode": sms,
-                "apiToken": token
-            ]
-        }
-
-        let candidates: [(String, [String: String], String?, SigFn)] = [
-            ("A1 国家码+验证码 / 带头", body(country), token,
-             { ts, tok in app + dev + ts + tok + sms + country + key }),
-            ("A2 国家码+验证码 / 不带头", body(country), nil,
-             { ts, tok in app + dev + ts + tok + sms + country + key }),
-            ("B1 app+dev+ts+tok+phone+sms / 带头", body(country), token,
-             { ts, tok in app + dev + ts + tok + sms + key }),
-            ("B2 app+dev+ts+tok+phone+sms / 不带头", body(country), nil,
-             { ts, tok in app + dev + ts + tok + sms + key }),
-            ("C1 app+dev+ts+phone+sms（无 tok）/ 带头", body(country), token,
-             { ts, _ in app + dev + ts + sms + key }),
-            ("C2 app+dev+ts+tok+phone+国家码 / 带头", body(country), token,
-             { ts, tok in app + dev + ts + tok + phone + country + key }),
-            ("D1 KEY+app+dev+ts+tok+phone+sms+KEY / 带头", body(country), token,
-             { ts, tok in key + app + dev + ts + tok + sms + key }),
-            ("E1 phoneCode=验证码 / 带头", body(sms), token,
-             { ts, tok in app + dev + ts + tok + sms + key }),
-            ("E2 phoneCode=验证码 / 不带头", body(sms), nil,
-             { ts, tok in app + dev + ts + tok + sms + key }),
-            ("F1 不带 signature / 带头", body(country), token, { _, _ in "" })
+        // (标签, body 组装, 额外请求头, 签名)
+        let candidates: [(String, BodyFn, [String: String], SigFn)] = [
+            ("S1 标准体+tok+phone+sms", { tok in
+                ["phone": phoneNumber, "phoneCode": country, "smsCode": sms, "apiToken": tok]
+             }, [:], { ts, tok in app + dev + ts + tok + phoneNumber + sms + key }),
+            ("S2 tok+phone+国家码+sms", { tok in
+                ["phone": phoneNumber, "phoneCode": country, "smsCode": sms, "apiToken": tok]
+             }, [:], { ts, tok in app + dev + ts + tok + phoneNumber + country + sms + key }),
+            ("S3 无 tok 签名", { tok in
+                ["phone": phoneNumber, "phoneCode": country, "smsCode": sms, "apiToken": tok]
+             }, [:], { ts, _ in app + dev + ts + phoneNumber + sms + key }),
+            ("S4 apiToken 走请求头", { _ in
+                ["phone": phoneNumber, "phoneCode": country, "smsCode": sms]
+             }, ["apiToken": token], { ts, tok in app + dev + ts + tok + phoneNumber + sms + key }),
+            ("S5 phoneCode=验证码", { tok in
+                ["phone": phoneNumber, "phoneCode": sms, "apiToken": tok]
+             }, [:], { ts, tok in app + dev + ts + tok + phoneNumber + sms + key }),
+            ("S6 前置KEY", { tok in
+                ["phone": phoneNumber, "phoneCode": country, "smsCode": sms, "apiToken": tok]
+             }, [:], { ts, tok in key + app + dev + ts + tok + phoneNumber + sms + key }),
+            ("S7 tok+phone 无验证码段", { tok in
+                ["phone": phoneNumber, "phoneCode": country, "smsCode": sms, "apiToken": tok]
+             }, [:], { ts, tok in app + dev + ts + tok + phoneNumber + key }),
+            ("S8 timestamp 前置", { tok in
+                ["phone": phoneNumber, "phoneCode": country, "smsCode": sms, "apiToken": tok]
+             }, [:], { ts, tok in app + dev + ts + tok + phoneNumber + country + sms + key + ts }),
+            ("S9 空签名", { tok in
+                ["phone": phoneNumber, "phoneCode": country, "smsCode": sms, "apiToken": tok]
+             }, [:], { _, _ in "" }),
+            ("S10 只手机号+验证码", { tok in
+                ["phone": phoneNumber, "smsCode": sms, "apiToken": tok]
+             }, [:], { ts, tok in app + dev + ts + tok + phoneNumber + sms + key })
         ]
 
         var failures: [String] = []
-        for (label, baseBody, auth, sigFn) in candidates.prefix(Self.maxAttempts) {
+        for (label, bodyFn, extra, sigFn) in candidates {
             let ts = SyaiBackend.timestampMillis()
-            var payload: [String: Any] = baseBody
+            var payload: [String: Any] = bodyFn(token)
             let sig = sigFn(ts, token)
             if !sig.isEmpty { payload["signature"] = sig }
-            var headers = ["timestamp": ts, "productModel": template.productModel]
-            if let auth { headers["Authorization"] = auth }
+            var headers = ["timestamp": ts, "productModel": productModel]
+            for (k, v) in extra { headers[k] = v }
 
             do {
                 let data = try await client.envelopedPOST(
-                    path: "user/checkSmsCode",
+                    path: "user/smsLogin",
                     body: payload,
                     extraHeaders: headers,
                     authed: false
                 )
-                if let result = Self.parseLoginResult(data, template: template) {
+                let parsed = Self.businessCode(data)
+                if Self.isSuccess(parsed.code), let root = parsed.root,
+                   let result = Self.parseLoginResult(root)
+                {
                     return result
                 }
-                let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                let code = root?["code"] as? String
-                let msg = root?["msg"] as? String
-                failures.append("\(label) → \(code ?? "no-code") \(msg ?? "")")
-                if Self.isRetryable(code: code, message: msg) { continue }
-                throw LoginIssue.server(code: code ?? "unknown", message: msg)
+                let code = parsed.code
+                failures.append("\(label) → \(code ?? "no-code") \(parsed.message ?? "")")
+                // 验证码本身有问题 / 手机号未注册等问题：签名已经通过，停止试探
+                if let code, !Self.isRetryable(code: code) {
+                    throw LoginIssue.server(code: code, message: parsed.message)
+                }
+                continue
             } catch let issue as LoginIssue {
                 throw issue
             } catch {
                 let text = String(describing: error)
-                failures.append("\(label) → \(text.prefix(160))")
+                failures.append("\(label) → \(text.prefix(140))")
                 if Self.isRetryable(text: text) { continue }
                 throw error
             }
@@ -179,28 +198,25 @@ public struct OttaiSmsLoginProvider {
         throw LoginIssue.allCandidatesFailed(failures)
     }
 
-    // MARK: - 判定
+    // MARK: - 判定与解析
 
-    private static func isRetryable(code: String?, message: String?) -> Bool {
-        let c = (code ?? "").lowercased()
-        let m = (message ?? "").lowercased()
+    /// 只有“签名 / token / 参数形态”类的失败才值得换候选继续试；
+    /// Sms_CodeInvalid 之类说明服务端已经认可了请求，必须停。
+    private static func isRetryable(code: String) -> Bool {
+        let c = code.lowercased()
         if c.contains("signature") || c.contains("token") { return true }
-        if m.contains("signature") || m.contains("token is null") { return true }
-        if c.isEmpty { return true }
+        if c == "user_invalidparams" || c == "user_timestampexpired" { return true }
+        if c == "authfailed_tokeninvalid" || c == "authfailed_tokennull" { return true }
         return false
     }
 
     private static func isRetryable(text: String) -> Bool {
         let t = text.lowercased()
-        return t.contains("signature") || t.contains("tokennull") || t.contains("token is null")
-            || t.contains("http 401") || t.contains("http 403") || t.contains("http 500")
+        return t.contains("signature") || t.contains("tokeninvalid") || t.contains("tokennull")
+            || t.contains("token is null") || t.contains("http 401") || t.contains("http 500")
     }
 
-    private static func parseLoginResult(
-        _ data: Data,
-        template: SyaiBackend
-    ) -> SyaiEnvelopedClient.LoginResult? {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    private static func parseLoginResult(_ root: [String: Any]) -> SyaiEnvelopedClient.LoginResult? {
         let dataObj = (root["data"] as? [String: Any]) ?? root
         let jwt = (dataObj["jwtToken"] as? [String: Any]) ?? dataObj
         guard let access = (jwt["accessToken"] as? String) ?? (dataObj["accessToken"] as? String),
