@@ -30,15 +30,15 @@ extension SyaiCGMManager {
         }
     }
 
-    /// 欧态第一段：发短信验证码，返回 apiToken（登录时还要用）
-    public func sendOttaiSmsCode(phone: String) async throws -> String {
+    /// 欧态第一段：发短信验证码，返回 apiToken + requestId（登录时两件都要用）
+    public func sendOttaiSmsCode(phone: String) async throws -> OttaiSmsTicket {
         try await OttaiSmsLoginProvider(phone: phone).sendCode()
     }
 
     /// 欧态第二段：拿验证码换 JWT + glucoseSecretKey，装上会话
-    public func loginOttai(phone: String, smsCode: String, apiToken: String) async throws {
+    public func loginOttai(phone: String, smsCode: String, ticket: OttaiSmsTicket) async throws {
         let result = try await OttaiSmsLoginProvider(phone: phone)
-            .login(smsCode: smsCode, apiToken: apiToken)
+            .login(smsCode: smsCode, ticket: ticket)
         var backend = SyaiBackend.ottaiTemplate.withCredentials(result.credentials)
         if let gsk = result.glucoseSecretKey, !gsk.isEmpty { backend.glucoseSecretKey = gsk }
         let session = SyaiAccountSession(email: phone, backend: backend, password: nil)

@@ -3,8 +3,9 @@
 //  SyaiKitUI
 //
 //  改造点：去掉邮箱/密码，改两段式登录
-//    ① 发验证码 user/smsCode → 拿 apiToken
-//    ② 提交验证码 user/checkSmsCode → JWT + glucoseSecretKey
+//    ① 发验证码 user/smsCode → 返回 apiToken + requestId
+//    ② 提交验证码 user/smsLogin（body: phoneCode/phone/validCode/requestId/signature）
+//       → JWT + glucoseSecretKey
 //
 
 import Combine
@@ -22,8 +23,8 @@ import SyaiKit
     private let onLoggedIn: () -> Void
     private let logger = SyaiLogger(category: "LoginViewModel")
     private var task: Task<Void, Never>?
-    /// 第一段返回的 apiToken，第二段签名要用
-    private var apiToken: String?
+    /// 第一段返回的 apiToken + requestId，第二段签名要用
+    private var ticket: OttaiSmsTicket?
 
     init(cgmManager: SyaiCGMManager, allowDebugFeatures _: Bool = false, onLoggedIn: @escaping () -> Void) {
         self.cgmManager = cgmManager
@@ -61,8 +62,8 @@ import SyaiKit
         task = Task { [weak self] in
             guard let self else { return }
             do {
-                let token = try await self.cgmManager.sendOttaiSmsCode(phone: phone)
-                self.apiToken = token
+                let ticket = try await self.cgmManager.sendOttaiSmsCode(phone: phone)
+                self.ticket = ticket
                 self.codeSent = true
                 self.isBusy = false
             } catch {
@@ -84,7 +85,7 @@ import SyaiKit
             }
             onLoggedIn()
         #else
-            guard canSubmit, let token = apiToken else { return }
+            guard canSubmit, let ticket = ticket else { return }
             errorMessage = nil
             isBusy = true
             let phone = normalizedPhone
@@ -93,7 +94,7 @@ import SyaiKit
             task = Task { [weak self] in
                 guard let self else { return }
                 do {
-                    try await self.cgmManager.loginOttai(phone: phone, smsCode: code, apiToken: token)
+                    try await self.cgmManager.loginOttai(phone: phone, smsCode: code, ticket: ticket)
                     self.isBusy = false
                     self.onLoggedIn()
                 } catch {
